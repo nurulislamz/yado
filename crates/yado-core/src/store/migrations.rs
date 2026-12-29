@@ -11,8 +11,8 @@ const POSTGRES_LOCK: &str = "SET LOCAL lock_timeout = '1h'; \
      SELECT 1 FROM (SELECT pg_advisory_xact_lock(7240319)) AS locked; \
      SET LOCAL lock_timeout = '10s'";
 // GET_LOCK names are per server and at most 64 characters, so hash the database name into it.
-const MYSQL_LOCK: &str = "SELECT GET_LOCK(SHA1(CONCAT('dwos_migrate:', DATABASE())), ?)";
-const MYSQL_UNLOCK: &str = "SELECT RELEASE_LOCK(SHA1(CONCAT('dwos_migrate:', DATABASE())))";
+const MYSQL_LOCK: &str = "SELECT GET_LOCK(SHA2(CONCAT('dwos_migrate:', DATABASE()), 256), ?)";
+const MYSQL_UNLOCK: &str = "SELECT RELEASE_LOCK(SHA2(CONCAT('dwos_migrate:', DATABASE()), 256))";
 // An ALTER waiting on a long transaction queues every later query behind it, so give up early and retry at the next start.
 const MYSQL_DDL_WAIT: &str = "SET SESSION lock_wait_timeout = 60";
 // name kept from rust-dwos so existing databases still migrate

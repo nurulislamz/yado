@@ -993,7 +993,7 @@ async fn hold_migration_lock(backend: Backend, url: &str) -> AnyConnection {
     let mut conn = AnyConnection::connect(url).await.unwrap();
     let sql = match backend {
         Backend::Sqlite => "BEGIN IMMEDIATE",
-        Backend::MySql => "SELECT GET_LOCK(SHA1(CONCAT('dwos_migrate:', DATABASE())), 0)",
+        Backend::MySql => "SELECT GET_LOCK(SHA2(CONCAT('dwos_migrate:', DATABASE()), 256), 0)",
         Backend::Postgres => "SELECT pg_advisory_lock(7240319)",
     };
     sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
@@ -1006,7 +1006,7 @@ async fn wait_for_waiters(pool: &AnyPool, backend: Backend, waiters: i64) {
         Backend::Sqlite => return,
         Backend::MySql => {
             "SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE OBJECT_TYPE = 'USER LEVEL LOCK' \
-             AND LOCK_STATUS = 'PENDING' AND OBJECT_NAME = SHA1(CONCAT('dwos_migrate:', DATABASE()))"
+             AND LOCK_STATUS = 'PENDING' AND OBJECT_NAME = SHA2(CONCAT('dwos_migrate:', DATABASE()), 256)"
         }
         Backend::Postgres => {
             "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
