@@ -68,19 +68,19 @@ impl TestDb {
             .expect("the test database admin dropped the reply")
     }
 
-    pub async fn open(&self) -> Store {
-        let store = Store::connect(&self.url).await.unwrap();
-        store.migrate().await.unwrap();
-        store
+    pub async fn remove(mut self) {
+        if let Some(reply) = self.request_removal() {
+            reply
+                .await
+                .expect("the test database admin dropped the reply");
+        }
     }
-}
 
-impl Drop for TestDb {
-    fn drop(&mut self) {
+    fn request_removal(&mut self) -> Option<oneshot::Receiver<()>> {
         let mysql = self.mysql_database.take();
         let postgres = self.postgres_database.take();
         if mysql.is_none() && postgres.is_none() {
-            return;
+            return None;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         admin()
@@ -90,9 +90,24 @@ impl Drop for TestDb {
                 reply: reply_tx,
             })
             .expect("the test database admin thread has stopped");
+        Some(reply_rx)
+    }
+
+    pub async fn open(&self) -> Store {
+        let store = Store::connect(&self.url).await.unwrap();
+        store.migrate().await.unwrap();
+        store
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let Some(reply) = self.request_removal() else {
+            return;
+        };
         // `blocking_recv` panics on a runtime thread. The admin runtime does the drop.
         std::thread::spawn(move || {
-            reply_rx
+            reply
                 .blocking_recv()
                 .expect("the test database admin dropped the reply");
         })
@@ -142,13 +157,13 @@ fn admin() -> &'static mpsc::UnboundedSender<Request> {
 async fn admin_loop(rx: &mut mpsc::UnboundedReceiver<Request>) {
     let mysql = MySqlPoolOptions::new()
         .max_connections(8)
-        .acquire_timeout(Duration::from_secs(10))
+        .acquire_timeout(Duration::from_secs(60))
         .connect(&mysql_admin_url())
         .await
         .unwrap();
     let postgres = PgPoolOptions::new()
         .max_connections(8)
-        .acquire_timeout(Duration::from_secs(10))
+        .acquire_timeout(Duration::from_secs(60))
         .connect(&postgres_admin_url())
         .await
         .unwrap();
@@ -456,7 +471,8 @@ async fn drop_mysql(pool: &MySqlPool, name: &str) {
 
 async fn kill_mysql(pool: &MySqlPool, name: &str) {
     let ids: Vec<u64> = sqlx::query_scalar(
-        "SELECT id FROM information_schema.processlist WHERE db = ? AND id <> CONNECTION_ID()",
+        // MySQL 26.10 cannot read the information_schema list while a query with an emoji runs.
+        "SELECT id FROM performance_schema.processlist WHERE db = ? AND id <> CONNECTION_ID()",
     )
     .bind(name)
     .fetch_all(pool)

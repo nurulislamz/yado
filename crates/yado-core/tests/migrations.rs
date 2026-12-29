@@ -187,7 +187,10 @@ fn text(value: impl Into<String>) -> Cell {
 type Fields = Vec<(&'static str, Cell)>;
 
 fn big_value() -> String {
-    format!("\"quote's \\ {}\"", "日本語🦀 ".repeat(50_000))
+    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| format!("\"quote's \\ {}\"", "日本語🦀 ".repeat(50_000)))
+        .clone()
 }
 
 fn workflows(serialization: &str, cancelled: bool, queued: bool) -> Vec<Fields> {
@@ -346,6 +349,13 @@ fn quoted(backend: Backend, column: &str) -> String {
 }
 
 async fn insert(pool: &AnyPool, backend: Backend, table: &str, fields: &Fields) {
+    insert_on(pool, backend, table, fields).await;
+}
+
+async fn insert_on<'e, E>(executor: E, backend: Backend, table: &str, fields: &Fields)
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
     let columns: Vec<String> = fields.iter().map(|(c, _)| quoted(backend, c)).collect();
     let marks: Vec<String> = (1..=fields.len())
         .map(|n| match backend {
@@ -365,7 +375,7 @@ async fn insert(pool: &AnyPool, backend: Backend, table: &str, fields: &Fields) 
             Cell::Int(value) => query.bind(*value),
         };
     }
-    query.execute(pool).await.unwrap();
+    query.execute(executor).await.unwrap();
 }
 
 fn cell(row: &AnyRow, column: &str) -> Option<Cell> {
@@ -529,48 +539,49 @@ async fn old_database(backend: Backend, schema: &str) -> (TestDb, Store, Seeded)
         .await
         .unwrap();
     let seeded = Seeded::of(schema);
-    let pool = store.pool();
+    let mut tx = store.pool().begin().await.unwrap();
     if seeded.legacy {
         for row in seeded.expected_workflows() {
             let fields = legacy_fields(backend, &row, "dbos_workflows");
-            insert(pool, backend, "dbos_workflows", &fields).await;
+            insert_on(&mut *tx, backend, "dbos_workflows", &fields).await;
         }
         for row in seeded.expected_steps() {
             let fields = legacy_fields(backend, &row, "dbos_steps");
-            insert(pool, backend, "dbos_steps", &fields).await;
+            insert_on(&mut *tx, backend, "dbos_steps", &fields).await;
         }
+        tx.commit().await.unwrap();
         return (db, store, seeded);
     }
     for row in seeded.expected_workflows() {
-        insert(pool, backend, "workflow_status", &row).await;
+        insert_on(&mut *tx, backend, "workflow_status", &row).await;
     }
     for row in seeded.expected_steps() {
-        insert(pool, backend, "operation_outputs", &row).await;
+        insert_on(&mut *tx, backend, "operation_outputs", &row).await;
     }
     if seeded.notifications {
         for row in notifications() {
-            insert(pool, backend, "notifications", &row).await;
+            insert_on(&mut *tx, backend, "notifications", &row).await;
         }
         for row in events() {
-            insert(pool, backend, "workflow_events", &row).await;
+            insert_on(&mut *tx, backend, "workflow_events", &row).await;
         }
     }
     if seeded.timeouts {
         for row in timeouts() {
-            insert(pool, backend, "workflow_timeouts", &row).await;
+            insert_on(&mut *tx, backend, "workflow_timeouts", &row).await;
         }
     }
     if seeded.history {
         for row in event_history() {
-            insert(pool, backend, "workflow_event_history", &row).await;
+            insert_on(&mut *tx, backend, "workflow_event_history", &row).await;
         }
     }
     if seeded.queues {
         for row in queues() {
-            insert(pool, backend, "workflow_queues", &row).await;
+            insert_on(&mut *tx, backend, "workflow_queues", &row).await;
         }
         for row in queue_entries() {
-            insert(pool, backend, "workflow_queue_entries", &row).await;
+            insert_on(&mut *tx, backend, "workflow_queue_entries", &row).await;
         }
     }
     // Explicit IDs do not move a Postgres sequence, and real rows would have.
@@ -579,7 +590,7 @@ async fn old_database(backend: Backend, schema: &str) -> (TestDb, Store, Seeded)
             sqlx::raw_sql(
                 "SELECT setval(pg_get_serial_sequence('notifications', 'message_id'), 42)",
             )
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .unwrap();
         }
@@ -587,11 +598,12 @@ async fn old_database(backend: Backend, schema: &str) -> (TestDb, Store, Seeded)
             sqlx::raw_sql(
                 "SELECT setval(pg_get_serial_sequence('workflow_queue_entries', 'sequence'), 5)",
             )
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .unwrap();
         }
     }
+    tx.commit().await.unwrap();
     (db, store, seeded)
 }
 
@@ -814,8 +826,7 @@ fn begin(id: &str) -> Begin<'_> {
     }
 }
 
-async fn assert_new_engine_works(db: &TestDb, seeded: Seeded) {
-    let engine = Engine::connect(&db.url, config()).await.unwrap();
+async fn assert_engine_works(engine: &Engine, seeded: Seeded) {
     let listed = engine
         .list_workflows(&WorkflowFilter::default())
         .await
@@ -877,12 +888,36 @@ async fn assert_new_engine_works(db: &TestDb, seeded: Seeded) {
     }
 }
 
+async fn assert_new_engine_works(db: &TestDb, seeded: Seeded) {
+    let engine = Engine::connect(&db.url, config()).await.unwrap();
+    assert_engine_works(&engine, seeded).await;
+    engine.store().pool().close().await;
+}
+
+async fn fresh_fingerprint(backend: Backend) -> &'static [String] {
+    static SQLITE: tokio::sync::OnceCell<Vec<String>> = tokio::sync::OnceCell::const_new();
+    static MYSQL: tokio::sync::OnceCell<Vec<String>> = tokio::sync::OnceCell::const_new();
+    static POSTGRES: tokio::sync::OnceCell<Vec<String>> = tokio::sync::OnceCell::const_new();
+    let cell = match backend {
+        Backend::Sqlite => &SQLITE,
+        Backend::MySql => &MYSQL,
+        Backend::Postgres => &POSTGRES,
+    };
+    cell.get_or_init(|| async {
+        let fresh = TestDb::create(backend).await;
+        let store = fresh.open().await;
+        let wanted = fingerprint(store.pool(), backend).await;
+        store.pool().close().await;
+        drop(store);
+        fresh.remove().await;
+        wanted
+    })
+    .await
+}
+
 async fn assert_fresh_shape(pool: &AnyPool, backend: Backend) {
-    let fresh = TestDb::create(backend).await;
-    let store = fresh.open().await;
     let upgraded = fingerprint(pool, backend).await;
-    let wanted = fingerprint(store.pool(), backend).await;
-    store.pool().close().await;
+    let wanted = fresh_fingerprint(backend).await;
     let differs: Vec<_> = upgraded
         .iter()
         .filter(|line| !wanted.contains(line))
@@ -892,7 +927,7 @@ async fn assert_fresh_shape(pool: &AnyPool, backend: Backend) {
         differs.is_empty(),
         "differs from a fresh database: {differs:#?}"
     );
-    assert_eq!(upgraded, wanted, "same lines in another order");
+    assert_eq!(upgraded.as_slice(), wanted, "same lines in another order");
 }
 
 all_dbs!(
@@ -1153,48 +1188,161 @@ fn stopped(error: &Error) -> bool {
     matches!(error, Error::Migration(message) if message == "stopped on request")
 }
 
-async fn resume_shapes(backend: Backend) -> Vec<&'static str> {
+fn resume_shapes(backend: Backend) -> Vec<(&'static str, &'static str)> {
     match backend {
-        Backend::Sqlite => vec![shape(backend, "f176afd"), shape(backend, "893a6fc")],
-        Backend::MySql => vec![shape(backend, "f9f7144"), shape(backend, "893a6fc")],
-        Backend::Postgres => vec![shape(backend, "fddbf8f")],
+        Backend::Sqlite => vec![
+            ("f176afd", shape(backend, "f176afd")),
+            ("893a6fc", shape(backend, "893a6fc")),
+        ],
+        Backend::MySql => vec![
+            ("f9f7144", shape(backend, "f9f7144")),
+            ("893a6fc", shape(backend, "893a6fc")),
+        ],
+        Backend::Postgres => vec![("fddbf8f", shape(backend, "fddbf8f"))],
     }
 }
 
-all_dbs!(an_upgrade_stopped_at_any_step_resumes, backend, {
-    for schema in resume_shapes(backend).await {
-        let mut stop_after = 0;
-        loop {
-            let (db, store, seeded) = old_database(backend, schema).await;
-            let result = store.migrate_stopping_after(stop_after).await;
-            let finished = match result {
-                Ok(()) => true,
-                Err(error) => {
-                    assert!(stopped(&error), "stopped after {stop_after}: {error}");
-                    false
-                }
-            };
-            let next = Store::connect(&db.url).await.unwrap();
-            next.migrate().await.unwrap_or_else(|error| {
-                panic!("resuming after {stop_after} steps: {error}");
-            });
-            assert_eq!(recorded(next.pool()).await, versions(backend));
-            assert_rows_survived(next.pool(), backend, seeded).await;
-            assert_fresh_shape(next.pool(), backend).await;
-            assert_new_engine_works(&db, seeded).await;
-            next.pool().close().await;
-            store.pool().close().await;
-            if finished {
-                break;
-            }
-            stop_after += 1;
+fn panic_message(error: tokio::task::JoinError) -> String {
+    if error.is_panic() {
+        let payload = error.into_panic();
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            (*message).to_owned()
+        } else if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else {
+            "non-string panic".to_owned()
         }
-        assert!(stop_after > 1, "the stopping point never reached a step");
+    } else {
+        error.to_string()
     }
+}
+
+async fn check_resume_point(
+    backend: Backend,
+    commit: &'static str,
+    schema: &'static str,
+    stop_after: usize,
+) -> bool {
+    let (db, store, seeded) = old_database(backend, schema).await;
+    let result = store.migrate_stopping_after(stop_after).await;
+    let finished = match result {
+        Ok(()) => true,
+        Err(error) => {
+            assert!(
+                stopped(&error),
+                "{commit} stopped after {stop_after}: {error}"
+            );
+            false
+        }
+    };
+    store.pool().close().await;
+    drop(store);
+    let engine = Engine::connect(&db.url, config())
+        .await
+        .unwrap_or_else(|error| {
+            panic!("{commit} resuming after {stop_after} steps: {error}");
+        });
+    assert_eq!(
+        recorded(engine.store().pool()).await,
+        versions(backend),
+        "{commit} stop_after={stop_after}"
+    );
+    assert_rows_survived(engine.store().pool(), backend, seeded).await;
+    assert_fresh_shape(engine.store().pool(), backend).await;
+    engine.store().migrate().await.unwrap_or_else(|error| {
+        panic!("{commit} second migrate after {stop_after} steps: {error}");
+    });
+    assert_engine_works(&engine, seeded).await;
+    engine.store().pool().close().await;
+    drop(engine);
+    db.remove().await;
+    finished
+}
+
+async fn check_all_resume_points(
+    backend: Backend,
+    commit: &'static str,
+    schema: &'static str,
+) -> usize {
+    const CONCURRENCY: usize = 6;
+    let mut set = tokio::task::JoinSet::new();
+    let mut task_stops = std::collections::HashMap::new();
+    let mut next_stop: usize = 0;
+    let mut first_finished: Option<usize> = None;
+    let mut finished_by_stop = std::collections::BTreeMap::new();
+    let mut failure: Option<(usize, String)> = None;
+
+    loop {
+        while failure.is_none()
+            && set.len() < CONCURRENCY
+            && first_finished.is_none_or(|end| next_stop < end)
+        {
+            let stop_after = next_stop;
+            next_stop += 1;
+            let handle = set.spawn(async move {
+                let finished = check_resume_point(backend, commit, schema, stop_after).await;
+                (stop_after, finished)
+            });
+            task_stops.insert(handle.id(), stop_after);
+        }
+
+        let Some(joined) = set.join_next_with_id().await else {
+            break;
+        };
+        match joined {
+            Ok((id, (stop_after, finished))) => {
+                task_stops.remove(&id);
+                finished_by_stop.insert(stop_after, finished);
+                if finished {
+                    first_finished =
+                        Some(first_finished.map_or(stop_after, |prev| prev.min(stop_after)));
+                }
+            }
+            Err(error) => {
+                let stop_after = task_stops.remove(&error.id()).unwrap_or(usize::MAX);
+                let message = panic_message(error);
+                if failure.as_ref().is_none_or(|(prev, _)| stop_after < *prev) {
+                    failure = Some((stop_after, message));
+                }
+            }
+        }
+    }
+
+    if let Some((stop_after, message)) = failure {
+        panic!("{commit} stopping point {stop_after} failed: {message}");
+    }
+
+    let end = first_finished.expect("the upgrade never finished");
+    assert!(end > 1, "{commit}: the stopping point never reached a step");
+    for stop_after in 0..=end {
+        assert!(
+            finished_by_stop.contains_key(&stop_after),
+            "{commit}: skipped stopping point {stop_after}"
+        );
+    }
+    for (&stop_after, &finished) in &finished_by_stop {
+        assert_eq!(
+            finished,
+            stop_after >= end,
+            "{commit}: unexpected completion state at stopping point {stop_after} (end={end})"
+        );
+    }
+    end + 1
+}
+
+all_dbs!(an_upgrade_stopped_at_any_step_resumes, backend, {
+    let _ = fresh_fingerprint(backend).await;
+    let mut total = 0;
+    for (commit, schema) in resume_shapes(backend) {
+        let count = check_all_resume_points(backend, commit, schema).await;
+        println!("{backend:?} {commit}: {count} stopping points");
+        total += count;
+    }
+    println!("{backend:?} total: {total} stopping points");
 });
 
 all_dbs!(an_upgrade_stopped_again_and_again_finishes, backend, {
-    for schema in resume_shapes(backend).await {
+    for (_, schema) in resume_shapes(backend) {
         let (db, store, seeded) = old_database(backend, schema).await;
         let mut runs = 0;
         loop {
